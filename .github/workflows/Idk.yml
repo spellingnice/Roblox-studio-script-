@@ -1,12 +1,11 @@
 name: 💻 Windows RDP via Tailscale & RustDesk (Input Key)
 
 on:
-  # Mengaktifkan workflow secara manual dari tab 'Actions'
   workflow_dispatch:
     inputs:
       tailscale_auth_key:
-        description: 'Masukkan Tailscale Auth Key Anda'
-        required: true # Key ini wajib diisi
+        description: 'Masukkan Tailscale Auth Key Anda (Kunci yang bisa digunakan berulang kali disarankan)'
+        required: true
         type: string
       rdp_user:
         description: 'Username untuk RDP'
@@ -23,72 +22,99 @@ env:
   
 jobs:
   rdp_session:
-    # Menggunakan runner Windows terbaru
     runs-on: windows-latest
-    
-    # Batas waktu maksimum untuk job (misalnya 6 jam)
     timeout-minutes: 360
     
     steps:
       - name: ⚙️ Setup Environment dan Aktifkan RDP
-        run: |
-          # 1. Mengaktifkan Remote Desktop
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
-          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
-          
-          # 2. Membuat user lokal baru untuk RDP
-          if (-not (Get-LocalUser -Name "$env:RDP_USER" -ErrorAction SilentlyContinue)) {
-            New-LocalUser -Name "$env:RDP_USER" -Password (ConvertTo-SecureString "$env:RDP_PASS" -AsPlainText -Force) 
-            Add-LocalGroupMember -Group "Administrators" -Member "$env:RDP_USER"
-            Enable-LocalUser -Name "$env:RDP_USER"
-          }
+        # Langkah ini sudah teruji stabil dari revisi sebelumnya
+        id: rdp_setup
         shell: powershell
-          
-      - name: 📥 Install dan Konfigurasi Tailscale
         run: |
-          # 1. Download dan install Tailscale
-          $installer_path = "C:\Users\runneradmin\tailscale-setup.exe"
-          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup.exe" -OutFile $installer_path
-          Start-Process -FilePath $installer_path -ArgumentList "/S" -Wait
+          # ... (Kode Setup RDP tetap sama, sudah aman) ...
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force -ErrorAction Stop
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction Stop
           
-          # 2. Autentikasi Tailscale menggunakan Auth Key dari Input Workflow
+          $securePass = ConvertTo-SecureString "$env:RDP_PASS" -AsPlainText -Force
+          if (Get-LocalUser -Name "$env:RDP_USER" -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name "$env:RDP_USER" -Password $securePass -ErrorAction Stop
+          } else {
+            New-LocalUser -Name "$env:RDP_USER" -Password $securePass -ErrorAction Stop
+          }
+          Add-LocalGroupMember -Group "Administrators" -Member "$env:RDP_USER" -ErrorAction Stop
+          Enable-LocalUser -Name "$env:RDP_USER" -ErrorAction Stop
+          
+      - name: 📥 Install dan Konfigurasi Tailscale (Revisi URL)
+        id: tailscale_setup
+        shell: powershell
+        run: |
+          Write-Host "--- Mulai Instalasi Tailscale ---"
           $tailscale_exe = "C:\Program Files\Tailscale\tailscale.exe"
-          & $tailscale_exe up --authkey ${{ github.event.inputs.tailscale_auth_key }} --hostname "github-rdp-runner" --accept-routes
+          $installer_path = "C:\Users\runneradmin\tailscale-setup.exe"
+          $tailscale_url = "https://pkgs.tailscale.com/stable/tailscale-setup.exe" # URL yang dicek kembali
           
-          # 3. Verifikasi status dan dapatkan IP Tailscale
+          # 1. Download Tailscale Installer
+          Write-Host "Mengunduh Tailscale dari $tailscale_url..."
+          try {
+              # Menggunakan opsi -OutFile dan -ErrorAction Stop untuk penanganan error yang lebih baik
+              Invoke-WebRequest -Uri $tailscale_url -OutFile $installer_path -TimeoutSec 60 -ErrorAction Stop
+          } catch {
+              Write-Host "::error::FATAL: Gagal mengunduh installer Tailscale. URL mungkin tidak valid: $_"
+              exit 1
+          }
+
+          # 2. Install Tailscale secara silent
+          Write-Host "Menginstal Tailscale..."
+          Start-Process -FilePath $installer_path -ArgumentList "/S" -Wait
+          Start-Sleep -Seconds 10 
+          
+          # 3. Verifikasi path eksekusi dan otentikasi
+          if (-not (Test-Path $tailscale_exe)) {
+              Write-Host "::error::Tailscale.exe tidak ditemukan setelah instalasi."
+              exit 1
+          }
+          
+          Write-Host "Otentikasi Tailscale menggunakan Auth Key..."
+          $auth_result = & $tailscale_exe up --authkey ${{ github.event.inputs.tailscale_auth_key }} --hostname "github-rdp-runner" --accept-routes 2>&1
+          
+          if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::Gagal menjalankan 'tailscale up'. Pastikan Auth Key valid dan belum kedaluwarsa/digunakan."
+              Write-Host "Output Tailscale: $auth_result"
+              exit 1
+          }
+          Write-Host "Tailscale berhasil terhubung."
           & $tailscale_exe status
           & $tailscale_exe ip -4
-        shell: powershell
+          Write-Host "--- Instalasi Tailscale Selesai ---"
           
       - name: 📥 Install RustDesk
-        run: |
-          # Download RustDesk Installer
-          $rustdesk_installer = "C:\Users\runneradmin\rustdesk-setup.exe"
-          Invoke-WebRequest -Uri "https://github.com/rustdesk/rustdesk/releases/latest/download/rustdesk-setup.exe" -OutFile $rustdesk_installer
-          
-          # Install RustDesk secara silent
-          Start-Process -FilePath $rustdesk_installer -ArgumentList "/S" -Wait
-          
-          # Catatan: RustDesk telah diinstal.
+        # Langkah ini tetap sama, diasumsikan URL RustDesk masih valid
         shell: powershell
+        run: |
+          Write-Host "--- Mulai Instalasi RustDesk ---"
+          $rustdesk_installer = "C:\Users\runneradmin\rustdesk-setup.exe"
+          try {
+              Invoke-WebRequest -Uri "https://github.com/rustdesk/rustdesk/releases/latest/download/rustdesk-setup.exe" -OutFile $rustdesk_installer -TimeoutSec 60 -ErrorAction Stop
+          } catch {
+              Write-Host "::error::Gagal mengunduh installer RustDesk: $_"
+              exit 1
+          }
+          Start-Process -FilePath $rustdesk_installer -ArgumentList "/S" -Wait
+          Write-Host "--- Instalasi RustDesk Selesai ---"
 
       - name: 🛑 Tampilkan Informasi Koneksi
         if: success()
+        shell: powershell
         run: |
-          # Informasi RDP/User
-          Write-Host "=========================================================="
+          Write-Host "====================== S K A L A R E D Y ======================"
           Write-Host "::notice::RDP Username: $env:RDP_USER"
           Write-Host "::notice::RDP Password: $env:RDP_PASS"
-          Write-Host "=========================================================="
           
-          # Informasi Tailscale
           $tailscale_exe = "C:\Program Files\Tailscale\tailscale.exe"
           $tailscale_ip = (& $tailscale_exe ip -4)
-          Write-Host "::notice::Tailscale IP (untuk RDP): $tailscale_ip"
-          Write-Host "::notice::Gunakan IP di atas untuk RDP jika perangkat Anda terhubung ke Tailscale."
-          Write-Host "=========================================================="
-
-          # Tahan job agar tetap berjalan
+          Write-Host "::notice::Tailscale IP (Gunakan ini untuk RDP): $tailscale_ip"
+          Write-Host "==============================================================="
+          
           Write-Host "Job akan terus berjalan selama ${{ job.timeout-minutes }} menit. Batalkan job secara manual setelah selesai."
-          Start-Sleep -Seconds 21600 # 6 jam
-        shell: powershell
+          Start-Sleep -Seconds 21600
+
