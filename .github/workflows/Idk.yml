@@ -1,0 +1,94 @@
+name: 💻 Windows RDP via Tailscale & RustDesk (Input Key)
+
+on:
+  # Mengaktifkan workflow secara manual dari tab 'Actions'
+  workflow_dispatch:
+    inputs:
+      tailscale_auth_key:
+        description: 'Masukkan Tailscale Auth Key Anda'
+        required: true # Key ini wajib diisi
+        type: string
+      rdp_user:
+        description: 'Username untuk RDP'
+        required: false
+        default: 'gh_runner'
+      rdp_pass:
+        description: 'Password untuk RDP'
+        required: false
+        default: 'P@ssw0rd123!'
+
+env:
+  RDP_USER: ${{ github.event.inputs.rdp_user }}
+  RDP_PASS: ${{ github.event.inputs.rdp_pass }}
+  
+jobs:
+  rdp_session:
+    # Menggunakan runner Windows terbaru
+    runs-on: windows-latest
+    
+    # Batas waktu maksimum untuk job (misalnya 6 jam)
+    timeout-minutes: 360
+    
+    steps:
+      - name: ⚙️ Setup Environment dan Aktifkan RDP
+        run: |
+          # 1. Mengaktifkan Remote Desktop
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          
+          # 2. Membuat user lokal baru untuk RDP
+          if (-not (Get-LocalUser -Name "$env:RDP_USER" -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name "$env:RDP_USER" -Password (ConvertTo-SecureString "$env:RDP_PASS" -AsPlainText -Force) 
+            Add-LocalGroupMember -Group "Administrators" -Member "$env:RDP_USER"
+            Enable-LocalUser -Name "$env:RDP_USER"
+          }
+        shell: powershell
+          
+      - name: 📥 Install dan Konfigurasi Tailscale
+        run: |
+          # 1. Download dan install Tailscale
+          $installer_path = "C:\Users\runneradmin\tailscale-setup.exe"
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup.exe" -OutFile $installer_path
+          Start-Process -FilePath $installer_path -ArgumentList "/S" -Wait
+          
+          # 2. Autentikasi Tailscale menggunakan Auth Key dari Input Workflow
+          $tailscale_exe = "C:\Program Files\Tailscale\tailscale.exe"
+          & $tailscale_exe up --authkey ${{ github.event.inputs.tailscale_auth_key }} --hostname "github-rdp-runner" --accept-routes
+          
+          # 3. Verifikasi status dan dapatkan IP Tailscale
+          & $tailscale_exe status
+          & $tailscale_exe ip -4
+        shell: powershell
+          
+      - name: 📥 Install RustDesk
+        run: |
+          # Download RustDesk Installer
+          $rustdesk_installer = "C:\Users\runneradmin\rustdesk-setup.exe"
+          Invoke-WebRequest -Uri "https://github.com/rustdesk/rustdesk/releases/latest/download/rustdesk-setup.exe" -OutFile $rustdesk_installer
+          
+          # Install RustDesk secara silent
+          Start-Process -FilePath $rustdesk_installer -ArgumentList "/S" -Wait
+          
+          # Catatan: RustDesk telah diinstal.
+        shell: powershell
+
+      - name: 🛑 Tampilkan Informasi Koneksi
+        if: success()
+        run: |
+          # Informasi RDP/User
+          Write-Host "=========================================================="
+          Write-Host "::notice::RDP Username: $env:RDP_USER"
+          Write-Host "::notice::RDP Password: $env:RDP_PASS"
+          Write-Host "=========================================================="
+          
+          # Informasi Tailscale
+          $tailscale_exe = "C:\Program Files\Tailscale\tailscale.exe"
+          $tailscale_ip = (& $tailscale_exe ip -4)
+          Write-Host "::notice::Tailscale IP (untuk RDP): $tailscale_ip"
+          Write-Host "::notice::Gunakan IP di atas untuk RDP jika perangkat Anda terhubung ke Tailscale."
+          Write-Host "=========================================================="
+
+          # Tahan job agar tetap berjalan
+          Write-Host "Job akan terus berjalan selama ${{ job.timeout-minutes }} menit. Batalkan job secara manual setelah selesai."
+          Start-Sleep -Seconds 21600 # 6 jam
+        shell: powershell
