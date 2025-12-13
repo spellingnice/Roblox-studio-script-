@@ -1,0 +1,150 @@
+name: 💻 Windows RDP
+
+on:
+  workflow_dispatch:
+    inputs:
+      tailscale_auth_key:
+        description: 'Masukkan Tailscale Auth Key Anda (Kunci yang bisa digunakan berulang kali disarankan)'
+        required: true
+        type: string
+      rdp_user:
+        description: 'Username untuk RDP'
+        required: false
+        default: 'gh_runner'
+      rdp_pass:
+        description: 'Password untuk RDP'
+        required: false
+        default: 'P@ssw0rd123!'
+
+env:
+  RDP_USER: ${{ github.event.inputs.rdp_user }}
+  RDP_PASS: ${{ github.event.inputs.rdp_pass }}
+  
+jobs:
+  rdp_session:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    
+    steps:
+      - name: ⚙️ Setup Environment dan Aktifkan RDP
+        id: rdp_setup
+        shell: powershell
+        run: |
+          Write-Host "--- Mulai Setup RDP ---"
+          
+          # 1. Mengaktifkan Remote Desktop via Registry
+          Write-Host "Mengaktifkan koneksi RDP di Registry..."
+          try {
+              Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force -ErrorAction Stop
+          } catch {
+              Write-Host "::error::Gagal mengubah Registry RDP: $_"
+              exit 1
+          }
+          
+          # 2. Mengaktifkan Aturan Firewall RDP
+          Write-Host "Mengaktifkan Firewall Rule untuk RDP..."
+          try {
+              Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction Stop
+          } catch {
+              Write-Host "::error::Gagal mengaktifkan NetFirewallRule: $_"
+              exit 1
+          }
+          
+          # 3. Membuat atau Mengatur User Lokal untuk RDP
+          Write-Host "Mengatur user RDP ($env:RDP_USER)..."
+          try {
+              $securePass = ConvertTo-SecureString "$env:RDP_PASS" -AsPlainText -Force
+              
+              if (Get-LocalUser -Name "$env:RDP_USER" -ErrorAction SilentlyContinue) {
+                Write-Host "User sudah ada. Mengatur ulang sandi."
+                Set-LocalUser -Name "$env:RDP_USER" -Password $securePass -ErrorAction Stop
+              } else {
+                Write-Host "Membuat user baru."
+                New-LocalUser -Name "$env:RDP_USER" -Password $securePass -ErrorAction Stop
+              }
+              
+              Add-LocalGroupMember -Group "Administrators" -Member "$env:RDP_USER" -ErrorAction Stop
+              Enable-LocalUser -Name "$env:RDP_USER" -ErrorAction Stop
+              
+          } catch {
+              Write-Host "::error::Gagal membuat/mengatur User Lokal RDP: $_"
+              exit 1
+          }
+          Write-Host "--- Setup RDP Selesai ---"
+          
+      - name: 📥 Install dan Konfigurasi Tailscale
+        id: tailscale_setup
+        shell: powershell
+        run: |
+          Write-Host "--- Mulai Instalasi Tailscale ---"
+          $tailscale_exe = "C:\Program Files\Tailscale\tailscale.exe"
+          $installer_path = "C:\Users\runneradmin\tailscale-setup.exe"
+          
+          # 1. Download Tailscale Installer
+          Write-Host "Mengunduh Tailscale..."
+          try {
+              Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup.exe" -OutFile $installer_path -TimeoutSec 60 -ErrorAction Stop
+          } catch {
+              Write-Host "::error::Gagal mengunduh installer Tailscale. Periksa koneksi internet runner: $_"
+              exit 1
+          }
+
+          # 2. Install Tailscale secara silent
+          Write-Host "Menginstal Tailscale..."
+          Start-Process -FilePath $installer_path -ArgumentList "/S" -Wait
+          Start-Sleep -Seconds 10 # Beri waktu agar layanan berjalan
+          
+          # 3. Verifikasi path eksekusi
+          if (-not (Test-Path $tailscale_exe)) {
+              Write-Host "::error::File tailscale.exe tidak ditemukan setelah instalasi."
+              exit 1
+          }
+          
+          # 4. Otentikasi Tailscale menggunakan Auth Key
+          Write-Host "Otentikasi Tailscale menggunakan Auth Key..."
+          # Menggunakan stderr (2>&1) untuk menangkap output error Tailscale
+          $auth_result = & $tailscale_exe up --authkey ${{ github.event.inputs.tailscale_auth_key }} --hostname "github-rdp-runner" --accept-routes 2>&1
+          
+          if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::Gagal menjalankan 'tailscale up'. Pastikan Auth Key valid dan belum kedaluwarsa/digunakan."
+              Write-Host "Output Tailscale: $auth_result"
+              exit 1
+          }
+
+          # 5. Tampilkan status Tailscale yang sukses
+          Write-Host "Tailscale berhasil terhubung."
+          & $tailscale_exe status
+          & $tailscale_exe ip -4
+          Write-Host "--- Instalasi Tailscale Selesai ---"
+          
+      - name: 📥 Install RustDesk
+        shell: powershell
+        run: |
+          Write-Host "--- Mulai Instalasi RustDesk ---"
+          $rustdesk_installer = "C:\Users\runneradmin\rustdesk-setup.exe"
+          try {
+              Invoke-WebRequest -Uri "https://github.com/rustdesk/rustdesk/releases/latest/download/rustdesk-setup.exe" -OutFile $rustdesk_installer -TimeoutSec 60 -ErrorAction Stop
+          } catch {
+              Write-Host "::error::Gagal mengunduh installer RustDesk: $_"
+              exit 1
+          }
+          
+          Write-Host "Menginstal RustDesk secara silent..."
+          Start-Process -FilePath $rustdesk_installer -ArgumentList "/S" -Wait
+          Write-Host "--- Instalasi RustDesk Selesai ---"
+
+      - name: 🛑 Tampilkan Informasi Koneksi
+        if: success()
+        shell: powershell
+        run: |
+          Write-Host "====================== S K A L A R E D Y ======================"
+          Write-Host "::notice::RDP Username: $env:RDP_USER"
+          Write-Host "::notice::RDP Password: $env:RDP_PASS"
+          
+          $tailscale_exe = "C:\Program Files\Tailscale\tailscale.exe"
+          $tailscale_ip = (& $tailscale_exe ip -4)
+          Write-Host "::notice::Tailscale IP (Gunakan ini untuk RDP): $tailscale_ip"
+          Write-Host "==============================================================="
+          
+          Write-Host "Job akan terus berjalan selama ${{ job.timeout-minutes }} menit. Batalkan job secara manual setelah selesai."
+          Start-Sleep -Seconds 21600
