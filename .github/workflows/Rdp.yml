@@ -1,0 +1,112 @@
+name: 💻 Windows RDP via Tailscale & RustDesk (Input Key)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tailscale_auth_key:
+        description: 'Masukkan Tailscale Auth Key Anda (reusable/one-time)'
+        required: true
+        type: string
+      rdp_password:
+        description: 'Password RDP & RustDesk (kosongkan untuk random)'
+        required: false
+        type: string
+      session_timeout:
+        description: 'Timeout sesi (menit, default 360)'
+        required: false
+        default: '360'
+        type: string
+
+jobs:
+  rdp_session:
+    runs-on: windows-latest
+    timeout-minutes: ${{ fromJson(github.event.inputs.session_timeout || '360') }}
+
+    steps:
+      - name: 🛡️ Generate Password jika Kosong
+        id: setup_pass
+        shell: powershell
+        run: |
+          if ('${{ github.event.inputs.rdp_password }}' -eq '') {
+            $random = -join ((33..126) | Get-Random -Count 20 | % {[char]$_})
+            Write-Host "::add-mask::$random"
+            echo "RDP_PASS=$random" >> $env:GITHUB_ENV
+          } else {
+            echo "RDP_PASS=${{ github.event.inputs.rdp_password }}" >> $env:GITHUB_ENV
+          }
+
+      - name: 🔧 Aktifkan RDP & Set Password
+        shell: powershell
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1
+          
+          net user runneradmin ${{ env.RDP_PASS }}
+          Write-Host "RDP aktif dengan password baru."
+
+      - name: 📥 Install Tailscale (Latest Stable)
+        shell: powershell
+        run: |
+          $tailscale_exe = "C:\Program Files\Tailscale\tailscale.exe"
+          $installer = Join-Path $env:TEMP "tailscale-setup.exe"
+
+          # Selalu latest otomatis (rekomendasi, tidak perlu update manual lagi)
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe"
+          
+          # Atau versi spesifik: $url = "https://pkgs.tailscale.com/stable/tailscale-setup-1.92.1.exe"
+
+          Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing
+          Start-Process -FilePath $installer -ArgumentList "/S" -Wait -NoNewWindow
+
+          # Wait loop
+          for ($i=0; $i -lt 12; $i++) {
+            if (Test-Path $tailscale_exe) { break }
+            Start-Sleep -Seconds 5
+          }
+          if (-not (Test-Path $tailscale_exe)) { exit 1 }
+
+          $result = & \( tailscale_exe up --authkey= \){{ github.event.inputs.tailscale_auth_key }} --hostname="gh-rdp-${{ github.run_id }}" --accept-routes --accept-dns=false 2>&1
+          if ($LASTEXITCODE -ne 0) { Write-Error $result; exit 1 }
+
+          $ip = & $tailscale_exe ip -4
+          echo "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+          Write-Host "Tailscale IP: $ip"
+
+      - name: 🖥️ Install RustDesk (1.4.4)
+        shell: powershell
+        run: |
+          $url = "https://github.com/rustdesk/rustdesk/releases/download/1.4.4/rustdesk-1.4.4-x86_64.exe"
+          $installer = Join-Path $env:TEMP "rustdesk.exe"
+          
+          Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing
+          Start-Process -FilePath $installer -ArgumentList "--silent-install" -Wait
+
+          $rustdesk_exe = "C:\Program Files\RustDesk\rustdesk.exe"
+          if (Test-Path $rustdesk_exe) {
+            & \( rustdesk_exe --password \){{ env.RDP_PASS }}
+          }
+
+      - name: ℹ️ Informasi Koneksi
+        shell: powershell
+        run: |
+          Write-Host @"
+          
+          ========================================
+          ✅ SESI RDP SIAP!
+          ========================================
+          Tailscale IP : ${{ env.TAILSCALE_IP }}
+          RDP Address  : ${{ env.TAILSCALE_IP }}:3389
+          Username     : runneradmin
+          Password     : ${{ env.RDP_PASS }}
+          
+          RustDesk     : Buka app di runner untuk ID
+          RustDesk Pass: ${{ env.RDP_PASS }}
+          
+          Timeout      : ${{ github.event.inputs.session_timeout || '360' }} menit
+          ========================================
+"@
+
+      - name: ⏳ Keep Alive
+        run: |
+          while (\( true) { Start-Sleep -Seconds 300; Write-Host " \)(Get-Date) - Runner aktif..." }
